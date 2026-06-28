@@ -1,0 +1,79 @@
+name: main-guard (reusable)
+
+# Reusable branch-protection replacement for armbrain-io's free-plan private repos.
+# GitHub free orgs can't enforce branch protection / required checks on private repos,
+# so this surfaces (does not block) a red main. A caller repo invokes it on push to main;
+# it waits for that commit's required checks and Slack-alerts on any failure.
+#
+# Caller usage (.github/workflows/main-guard.yml in the consuming repo):
+#   name: main-guard
+#   on: { push: { branches: [main] } }
+#   permissions: { checks: read, contents: read }
+#   jobs:
+#     guard:
+#       uses: armbrain-io/.github/.github/workflows/main-guard.yml@main
+#       secrets: inherit          # passes SLACK_ALERT_WEBHOOK through
+#       # with: { required_checks: "build test lint" }   # override per repo
+
+on:
+  workflow_call:
+    inputs:
+      required_checks:
+        description: "Space-separated check names that must be green on main."
+        type: string
+        default: "schema-drift gitleaks osv-scanner semgrep gateway-audit merge-window"
+      runs_on:
+        description: "JSON array or label for the runner."
+        type: string
+        default: '["self-hosted","linux","x64","fellowship"]'
+    secrets:
+      SLACK_ALERT_WEBHOOK:
+        required: false
+
+jobs:
+  guard:
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    permissions:
+      checks: read
+      contents: read
+    steps:
+      - name: Wait for required checks and alert on failure
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SLACK_WEBHOOK: ${{ secrets.SLACK_ALERT_WEBHOOK }}
+          SHA: ${{ github.sha }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+          PUSHER: ${{ github.event.pusher.name }}
+          REQUIRED: ${{ inputs.required_checks }}
+        run: |
+          set -euo pipefail
+          API="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs?per_page=100"
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${SHA}/checks"
+          deadline=$((SECONDS + 1800))
+          failed=""
+          while :; do
+            resp=$(curl -sf -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" "$API")
+            pending=0; failed=""
+            for ctx in $REQUIRED; do
+              row=$(printf '%s' "$resp" | jq -r --arg n "$ctx" \
+                '[.check_runs[]|select(.name==$n)]|sort_by(.started_at)|last // empty | "\(.status)|\(.conclusion)"')
+              [ -z "$row" ] && continue
+              status="${row%%|*}"; concl="${row##*|}"
+              [ "$status" != "completed" ] && pending=1
+              case "$concl" in
+                failure|timed_out|cancelled|action_required|startup_failure) failed="$failed $ctx" ;;
+              esac
+            done
+            [ -n "$failed" ] && break
+            [ "$pending" -eq 0 ] && break
+            [ "$SECONDS" -gt "$deadline" ] && { echo "Timed out"; break; }
+            sleep 20
+          done
+          if [ -z "$failed" ]; then echo "All required checks green on ${SHA}."; exit 0; fi
+          echo "RED on main:${failed} (${SHA})"
+          [ -z "${SLACK_WEBHOOK:-}" ] && { echo "No SLACK_ALERT_WEBHOOK; skipping alert."; exit 0; }
+          short="${SHA:0:8}"; firstline="${COMMIT_MSG%%$'\n'*}"
+          text=":rotating_light: *main is RED* on \`${GITHUB_REPOSITORY}\`\nFailed:${failed}\nCommit \`${short}\` by ${PUSHER:-unknown} — ${firstline}\n${RUN_URL}"
+          curl -s -X POST "$SLACK_WEBHOOK" -H 'Content-Type: application/json' \
+            -d "$(jq -nc --arg t "$text" '{text:$t}')"
